@@ -1,4 +1,4 @@
-# Reproduce RDR2 Co-op issue #142
+# Reproduce RDR2 Co-op [issue #142](https://github.com/BigCheeseThe3st/rdr2-coop/issues/142)
 
 This runs Co-op's loader without launching the game. Use 64-bit Python 3.11 or newer on Windows, Visual Studio Build Tools with x64 C++ and C++/CLI support, .NET Framework 4.8 or 4.8.1, and the .NET 9 SDK. The runner builds the test DLLs in a temporary directory.
 
@@ -16,19 +16,19 @@ python tools/repro-142/repro.py .\dist
 
 The script runs the loader from a temporary directory with a mock ScriptHook and one small C# script. Use a trusted Co-op build. Neither the game folder nor its saves are used.
 
-## Results
+## Reading the result
 
-- `REPRODUCED` (exit 1) means the control passed and early .NET Framework entry led to `0xC00000FD` in `AssemblyLoadContext.LoadFromStream`.
-- `PASS` (exit 0) means both runs completed, with managed startup and reloads on one worker and native calls on the expected game fiber.
-- `INCONCLUSIVE` (exit 3) means eight warm launches completed without a crash or a verified dedicated worker. Windows chooses the stack addresses, so the failure can depend on the machine.
-- Exit 2 means a build, setup or test failure. The script prints the path to a text report with compiler output, loader hashes, stack information and Co-op's host and core logs.
+The control starts Co-op directly. The second process runs .NET Framework on the game thread first, then starts the same Co-op build.
 
-The console shows the source path, loader hashes, thread IDs, stack ranges, exit code and checks for each run. The report also includes complete compiler output, the child process output and both Co-op logs. In the stock loader, `host/RDR2Coop.cpp` creates the 16 MiB fiber in `OnManagedFiber` and switches the game thread onto it. `api/Core/ScriptDomain.cs` then calls `AssemblyLoadContext.LoadFromStream`. A warm run with `originalThread=1`, `belowOriginal=1`, exit `0xC00000FD` and zero probe constructors shows that the crash happened on that path before the script started.
+- `REPRODUCED` (exit 1) means the control completed and the second scenario exited with `0xC00000FD` before the probe started. The console shows the last Core message and the actual managed stack in call order. Look for `ScriptDomain.LoadScriptsFromAssembly` calling `AssemblyLoadContext.LoadFromStream`.
+- `PASS` (exit 0) means each process used one worker thread and stack for startup, Insert reload and a simulated save reload. The runner also checks ticks, F6 presses and releases, and which fiber ran each mock native call.
+- `INCONCLUSIVE` (exit 3) means the probe still ran on the game thread and all eight attempts with .NET Framework first completed.
+- Exit 2 means setup, the control or another check failed. The console identifies the failed step.
 
-## What triggers the crash
+The text report starts with the same summary. It includes the build output, file hashes, every attempt, the original stack trace and Co-op's Host and Core logs.
 
-Both processes reserve a 16 MiB fiber stack, create the 1 MiB game fiber and free the first reservation before Co-op creates its own stack. Windows can then reuse the lower address. The warm run also makes a single .NET Framework call on the game fiber before invoking Co-op's registered callback. This lets the Framework CLR cache the original stack limits.
+## Why stack placement matters
 
-The official 0.9.2 loader can then crash while loading `Probe.dll`, before the constructor runs. The observer records the Windows stack and stack pointer at the first exception. An exception also occurs during healthy loads. The patch keeps .NET work on a dedicated thread with a stable stack. The test checks script construction, keyboard input, Insert reload, a simulated save reload and native-call dispatch.
+In 0.9.2, `OnManagedFiber` in `host/RDR2Coop.cpp` switches the game thread to a 16 MiB stack. If .NET Framework ran earlier, it may still use the original stack limits. Both scenarios free a 16 MiB reservation just before Co-op starts so Windows can place the new stack below the original one. Placement varies between launches.
 
-This reproduces the suspected mechanism in [issue #142](https://github.com/BigCheeseThe3st/rdr2-coop/issues/142) with a controlled early .NET entry.
+The observer samples Windows stack bounds and the stack pointer at the first C++ or CLR exception. Healthy runs can raise that exception too. Use the process exit code to identify the crash. The sample shows where Windows placed the stack. Any limits cached inside the CLR are inferred.

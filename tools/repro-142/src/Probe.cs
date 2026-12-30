@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using RDR2DN;
 using Memory = RDR2DN.NativeMemory;
@@ -8,16 +9,19 @@ public unsafe class Probe : RDR2.Script
 {
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll")] static extern bool IsThreadAFiber();
+    [DllImport("kernel32.dll")] static extern void GetCurrentThreadStackLimits(out nuint low, out nuint high);
 
-    static void Check(bool passed)
+    static void Check(bool passed, [CallerArgumentExpression("passed")] string check = "")
     {
-        if (!passed) Environment.Exit(31);
+        if (passed) return;
+        WriteLine($"Probe check failed: {check}");
+        Environment.Exit(31);
     }
 
     public Probe()
     {
-        Console.WriteLine($"Probe tid={GetCurrentThreadId()} fiber={IsThreadAFiber()}");
-        Console.Out.Flush();
+        GetCurrentThreadStackLimits(out var low, out var high);
+        WriteLine($"Probe tid={GetCurrentThreadId()} fiber={IsThreadAFiber()} stack={low:X16}..{high:X16}");
         Check(Memory.GetGameVersion() == 16);
         Check(*NativeFunc.InvokeInternal(0xAC02, new ulong[] { 9, 12 }) == 21);
         Check(NativeFunc.InvokeInternal(0xAC04, Array.Empty<ulong>()) == null);

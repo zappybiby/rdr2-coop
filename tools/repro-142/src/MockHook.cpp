@@ -20,12 +20,17 @@ __declspec(dllexport) void keyboardHandlerUnregister(Keyboard) { keyboard = null
 
 extern "C" __declspec(dllexport) void RunScript()
 {
+    // This DLL has its own CRT. Preserve the order of callbacks and managed output on the pipe.
+    if (!gameFiber) setvbuf(stdout, nullptr, _IONBF, 0);
     if (!script || !keyboard) {
         puts("ScriptHook registration failed. See RDR2Coop.Host.log.");
         ExitProcess(10);
     }
+    void* current = GetCurrentFiber();
+    if (gameFiber && (gameFiber == current || gameThread != GetCurrentThreadId())) ExitProcess(16);
     gameThread = GetCurrentThreadId();
-    gameFiber = GetCurrentFiber();
+    gameFiber = current;
+    printf("callback frame=%d tid=%lu fiber=%p\n", frames, gameThread, gameFiber);
     script();
     ExitProcess(11);
 }
@@ -47,7 +52,10 @@ __declspec(dllexport) void scriptWait(DWORD delay)
     if (GetCurrentThreadId() != gameThread || GetCurrentFiber() != gameFiber) ExitProcess(13);
     ++frames;
     if (frames == 1 || frames == 6 || frames == 11) Press(VK_F6);
-    if (frames == 4) Press(VK_INSERT);
+    if (frames == 4) {
+        puts("Insert pressed");
+        Press(VK_INSERT);
+    }
     if (frames == 8) {
         // Simulate ScriptHook replacing the game's script fiber after loading a save.
         auto next = CreateFiber(0, Reload, nullptr);

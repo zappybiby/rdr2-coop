@@ -74,7 +74,7 @@ def stage(source, target, log):
     for folder, dll in zip(RUNTIME_DIRS, ("hostfxr.dll", "coreclr.dll")):
         if not any((target / folder).glob(f"*/{dll}")):
             raise ValueError(f"Missing the bundled {dll} under {folder}.")
-    for file in LOADER_FILES[:2]:
+    for file in LOADER_FILES[:3]:
         with (target / file).open("rb") as stream:
             log(f"{file} SHA-256 {hashlib.file_digest(stream, 'sha256').hexdigest()}")
 
@@ -93,108 +93,193 @@ def build(target, log):
         errors="replace",
         timeout=180,
     )
-    log(compiler.stdout.replace(str(target), "[test]"), console=False)
+    log(compiler.stdout.replace(str(target), "[test]"))
     if compiler.returncode != 0:
         raise RuntimeError("Build failed. See the report for compiler output and check the prerequisites.")
 
 
-def launch(target, mode, log):
-    core = target / "scripts" / "RDR2Coop.Core.log"
-    core.unlink(missing_ok=True)
-    run = subprocess.run(
-        [sys.executable, "-I", str(__file__), "--child", mode],
-        cwd=target,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        timeout=45,
-    )
-    code = run.returncode & 0xFFFFFFFF
-    log(f"{mode} exit 0x{code:08X}")
-    for line in run.stdout.splitlines():
-        if line != "tick":
-            log(
-                line,
-                console=line.startswith(("game ", "exception ", "Probe ", "finished "))
-                or "LoadFromStream(" in line
-                or "Entered .NET Framework" in line
-                or line.startswith(("The loader went idle.", "ScriptHook registration failed.")),
-            )
-    core_text = ""
-    for name in ("Host", "Core"):
-        path = target / "scripts" / f"RDR2Coop.{name}.log"
-        if path.exists():
-            contents = path.read_text(encoding="utf-8", errors="replace")
-            log(f"{name} log\n{contents.replace(str(target), '[test]')}", console=False)
-            for line in contents.splitlines():
-                if "[ERROR]" in line or "entry point" in line or "loader idle" in line:
-                    log(f"{name}: {line}")
-            if name == "Core":
-                core_text = contents
-    return code, run.stdout, core_text
+def stack_size(low, high):
+    return f"{(int(high, 16) - int(low, 16)) / (1024 * 1024):g} MiB"
 
 
-def check_result(result):
-    code, output, core = result
-    lines = output.splitlines()
-    starts = re.findall(r"(?m)^Probe tid=(\d+) fiber=(True|False)$", output)
-    completed = (
-        code == 0
-        and len(starts) == 3
-        and lines.count("tick") == 16
-        and lines.count("down 117") == lines.count("up 117") == 3
-        and "Reloading scripts (Insert)" in core
-        and "[ERROR]" not in core
-    )
-    game_thread = re.search(r"(?m)^game tid=(\d+)", output)
-    on_worker = (
-        completed
-        and len(set(starts)) == 1
-        and starts[0][1] == "False"
-        and game_thread
-        and starts[0][0] != game_thread[1]
-        and "otherThread=0 otherFiber=0" in output
-    )
-    return completed, on_worker
+class Run:
+    """Measurements from one loader process."""
+
+    def __init__(self, code, output, host, core):
+        self.code = code
+        self.output = output
+        self.host = host
+        self.core = core
+        self.frames = re.findall(r"(?m)^\s*at ([^( \n]+)\(", output)
+        self.game = re.search(r"(?m)^game tid=(\d+) stack=([0-9A-F]+)\.\.([0-9A-F]+)$", output)
+        self.starts = re.findall(r"(?m)^Probe tid=(\d+) fiber=(True|False) stack=([0-9A-F]+)\.\.([0-9A-F]+)$", output)
+        self.framework = re.search(r"(?m)^framework tid=(\d+) module=clr\.dll$", output)
+        lines = output.splitlines()
+        self.ticks = lines.count("tick")
+        self.down = lines.count("down 117")
+        self.up = lines.count("up 117")
+        end = re.search(r"(?m)^finished frames=(\d+) natives=(\d+) otherThread=(\d+) otherFiber=(\d+)$", output)
+        self.frames_run, self.calls, self.other_thread, self.other_fiber = (
+            map(int, end.groups()) if end else (0, 0, 0, 0)
+        )
+
+    def startup_overflow(self):
+        return (
+            self.game is not None and self.framework is not None and self.game[1] == self.framework[1]
+            and self.code == OVERFLOW and not self.starts
+            and "System.Runtime.Loader.AssemblyLoadContext.LoadFromStream" in self.frames
+            and "RDR2DN.ScriptDomain.LoadScriptsFromAssembly" in self.frames
+        )
+
+    def worker(self):
+        return (
+            self.game is not None and len(self.starts) == 3 and len(set(self.starts)) == 1
+            and self.starts[0][1] == "False" and self.starts[0][0] != self.game[1]
+        )
+
+    def problem(self, early_framework):
+        if "[ERROR]" in self.core:
+            return next(line for line in self.core.splitlines() if "[ERROR]" in line)
+        if self.code:
+            if missing := re.search(r"entry point (.+)", self.host):
+                return missing[1]
+            if error := re.search(r"(?m)^.*(?:failed|went idle).*$", self.output):
+                return error[0]
+            return f"Process exited with 0x{self.code:08X}."
+        if not self.game or bool(self.framework) != early_framework:
+            return "Missing or unexpected startup measurements."
+        if self.framework and self.framework[1] != self.game[1]:
+            return ".NET Framework ran on a different thread from the game callback."
+        if "Reloading scripts (Insert)" not in self.core:
+            return "Co-op did not log an Insert reload."
+        # Count starts in the actual intervals between the mock's two reload requests.
+        phases = re.split(r"(?m)^(?:Insert pressed|callback frame=8 .*)$", self.output)
+        if len(phases) != 3:
+            return "Missing or repeated reload markers in the ScriptHook trace."
+        for label, phase in zip(("Startup", "Insert reload", "Simulated save reload"), phases):
+            count = phase.count("Probe tid=")
+            if count != 1:
+                return f"{label} recorded {count} probe starts, expected one."
+        if len(self.starts) != 3:
+            return "Missing stack measurements for one or more probe starts."
+        if self.frames_run != 16 or self.ticks != 16:
+            return f"Recorded {self.ticks}/16 script ticks and {self.frames_run}/16 game frames."
+        if self.down != 3 or self.up != 3:
+            return f"Recorded {self.down}/3 F6 presses and {self.up}/3 releases."
+        if not self.calls:
+            return "ScriptHook recorded zero native calls."
+        if self.other_thread:
+            return f"{self.other_thread:,} of {self.calls:,} native calls ran on another thread."
+        if not self.worker() and any(start[0] != self.game[1] for start in self.starts):
+            return "The three script starts did not share a single worker thread and stack."
+        if self.worker() and self.other_fiber:
+            return f"{self.other_fiber:,} of {self.calls:,} native calls ran on another fiber."
+        return None
+
+    def thread_summary(self):
+        game = self.game[1]
+        if self.worker():
+            thread, _, low, high = self.starts[0]
+            return f"game thread {game}, worker {thread} ({stack_size(low, high)} stack)"
+        return f"game thread {game} also ran the probe"
+
+    def crash_details(self):
+        lines = []
+        if not self.code:
+            return []
+        if self.core.strip():
+            message = re.sub(r"^(?:\[[^\]]+\] )+", "", self.core.strip().splitlines()[-1])
+            lines.append(f"  Last Core log           {message}")
+        if self.frames:
+            lines.append("\n  Managed stack (caller first)")
+            lines.extend(f"    {frame}" for frame in reversed(self.frames[:10]))
+
+        # This sample precedes termination. The first C++ or CLR exception can also occur on success.
+        sample = re.search(
+            r"(?m)^first-chance code=\w+ tid=(\d+) stack=([0-9A-F]+)\.\.([0-9A-F]+) rsp=([0-9A-F]+)$",
+            self.output,
+        )
+        if self.code == OVERFLOW and self.game and sample and sample[1] == self.game[1]:
+            original = stack_size(self.game[2], self.game[3])
+            active = stack_size(sample[2], sample[3])
+            lines.append(f"\n  Game thread {sample[1]} at the first observed exception")
+            lines.append(f"    Original stack {original}, active stack {active}.")
+            low, high, sp = (int(value, 16) for value in sample.groups()[1:])
+            distance = int(self.game[2], 16) - sp
+            if low <= sp < high and distance > 0:
+                lines.append(f"    Stack pointer {distance:,} bytes below the original lower limit,")
+                lines.append(f"    {(sp - low) / (1024 * 1024):.2f} MiB above the active lower limit.")
+        return lines
 
 
-def report_checks(result, log):
-    code, output, _ = result
-    starts = re.findall(r"(?m)^Probe tid=(\d+) fiber=(True|False)$", output)
-    completed, on_worker = check_result(result)
-    log(
-        f"Checks: constructors={len(starts)}/3, ticks={output.splitlines().count('tick')}/16, "
-        f"key-down={output.splitlines().count('down 117')}/3, "
-        f"key-up={output.splitlines().count('up 117')}/3, "
-        f"completed={completed}, dedicated-worker={on_worker}, exit=0x{code:08X}"
-    )
-    return completed, on_worker
+def launch(target, mode, details):
+    paths = [target / "scripts" / f"RDR2Coop.{name}.log" for name in ("Host", "Core")]
+    for path in paths:
+        path.unlink(missing_ok=True)
+    try:
+        run = subprocess.run(
+            [sys.executable, "-I", str(__file__), "--child", mode],
+            cwd=target,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=45,
+        )
+        code = run.returncode & 0xFFFFFFFF
+        output = run.stdout
+        details.append(f"Process exit 0x{code:08X}\n{output}")
+    except subprocess.TimeoutExpired as error:
+        details.append((error.stdout or b"").decode(errors="replace"))
+        raise RuntimeError(f"{mode} launch timed out after 45 seconds.") from error
+    finally:
+        logs = []
+        for path in paths:
+            contents = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+            contents = contents.replace(str(target), "[test]")
+            details.append(f"{path.name}\n{contents}")
+            logs.append(contents)
+    return Run(code, output, *logs)
 
 
-def compare(target, log):
-    log("Control runs Co-op directly.")
-    completed, cold_worker = report_checks(launch(target, "cold", log), log)
-    if not completed:
-        log("CONTROL FAILED. See the report for the loader output.")
-        return 2
-    log("Repro enters .NET Framework on the game thread before Co-op starts.")
+def compare(target, control, details):
+    if problem := control.problem(False):
+        return 2, ["CONTROL FAILED", f"  {problem}", *control.crash_details()]
+
     for attempt in range(1, WARM_ATTEMPTS + 1):
-        log(f"Warm run {attempt}/{WARM_ATTEMPTS}")
-        result = launch(target, "warm", log)
-        code, output, _ = result
-        completed, warm_worker = report_checks(result, log)
-        if code == OVERFLOW and "LoadFromStream(" in output:
-            log("REPRODUCED 0xC00000FD in LoadFromStream.")
-            return 1
-        if not completed:
-            log("TEST FAILED. See the report for the loader output.")
-            return 2
-        if cold_worker and warm_worker:
-            log("PASS. Stable worker, native calls on the game fiber, input and both reloads.")
-            return 0
-    log(f"INCONCLUSIVE. {WARM_ATTEMPTS} warm launches finished without confirming the fix.")
-    return 3
+        details.append(f"=== .NET Framework first, attempt {attempt} ===")
+        test = launch(target, "warm", details)
+        if test.startup_overflow():
+            return 1, [
+                f"REPRODUCED   Stack overflow (0x{test.code:08X})",
+                "",
+                f"  Co-op alone             {control.ticks} ticks, {len(control.starts)} script starts",
+                f"  .NET Framework first    Crash before the probe started (attempt {attempt})",
+                *test.crash_details(),
+            ]
+        if problem := test.problem(True):
+            return 2, [f"FAILED   .NET Framework first, attempt {attempt}", f"  {problem}", *test.crash_details()]
+        if control.worker() != test.worker():
+            return 2, ["FAILED   The two launches used different threading models.",
+                       f"  Co-op alone             {control.thread_summary()}",
+                       f"  .NET Framework first    {test.thread_summary()}"]
+        if test.worker():
+            return 0, [
+                "PASS   Both launches completed",
+                "",
+                f"  Co-op alone             {control.thread_summary()}",
+                f"  .NET Framework first    {test.thread_summary()}",
+                "",
+                "  The worker stack stayed the same through Insert and simulated save reloads.",
+                f"  Each run delivered {test.ticks} ticks, {test.down} F6 presses and {test.up} releases.",
+                f"  All {control.calls + test.calls:,} mock native calls ran on the game fiber.",
+            ]
+    return 3, [
+        f"INCONCLUSIVE   All {WARM_ATTEMPTS} launches with .NET Framework first completed.",
+        "  The runs did not confirm a dedicated worker. Thread and stack samples are in the report.",
+        f"  Co-op alone             {control.thread_summary()}",
+        f"  Last attempt            {test.thread_summary()}",
+    ]
 
 
 def child(mode):
@@ -218,28 +303,32 @@ def main():
         parser.error("Run on Windows with x64 Python.")
     if args.child:
         return child(str(args.source))
+    source = args.source.resolve()
+    title = f"RDR2 Co-op #142  |  {source.name}"
+    details = [f"Source: {source.name}", f"Environment: {platform.platform()}, Python {platform.python_version()}, x64"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="rdr2-coop-142-") as folder:
+            target = Path(folder)
+            stage(source, target, details.append)
+            build(target, details.append)
+            details.append("=== Co-op alone ===")
+            control = launch(target, "cold", details)
+            if loader := re.search(r"RDR2Coop\.asi (\S+) loaded from", control.host):
+                title = f"RDR2 Co-op #142  |  Loader {loader[1]}"
+            if api := re.search(r"resolved to API (\d+(?:\.\d+)+)", control.core):
+                title += f"  |  API {api[1]}"
+            status, summary = compare(target, control, details)
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
+        status, summary = 2, [f"ERROR   {error}"]
+
+    result = "\n".join(summary)
+    print(f"{title}\n\n{result}\n")
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", prefix="RDR2-Coop-142-", suffix=".txt", delete=False
     ) as report:
-        def log(line, *, console=True):
-            report.write(line + "\n")
-            report.flush()
-            if console:
-                print(line, flush=True)
-
-        try:
-            log(f"Source: {args.source.resolve()}")
-            log(f"Environment: {platform.platform()}, Python {platform.python_version()}, x64")
-            with tempfile.TemporaryDirectory(prefix="rdr2-coop-142-") as folder:
-                target = Path(folder)
-                stage(args.source.resolve(), target, log)
-                build(target, log)
-                return compare(target, log)
-        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
-            log(f"ERROR {error}")
-            return 2
-        finally:
-            print(f"Report saved to {report.name}")
+        report.write(f"{title}\n\n{result}\n\n" + "\n".join(details) + "\n")
+    print(f"Full report  {report.name}")
+    return status
 
 
 if __name__ == "__main__":

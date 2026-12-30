@@ -5,11 +5,9 @@
 
 extern "C" __declspec(dllimport) void RunScript();
 static void* reservedFiber;
-static DWORD gameThread;
-static ULONG_PTR originalLow, originalHigh;
 static volatile LONG sawException;
 
-// Log the first exception's actual Windows stack. No CLR private symbols or version offsets.
+// Sample the first C++ or CLR exception. The process exit code is recorded separately.
 static LONG CALLBACK Observe(EXCEPTION_POINTERS* event)
 {
     DWORD code = event->ExceptionRecord->ExceptionCode;
@@ -17,9 +15,8 @@ static LONG CALLBACK Observe(EXCEPTION_POINTERS* event)
         ULONG_PTR low, high;
         GetCurrentThreadStackLimits(&low, &high);
         auto sp = event->ContextRecord->Rsp;
-        printf("exception code=0x%08lX tid=%lu stack=%p..%p rsp=%p originalThread=%d belowOriginal=%d\n",
-               code, GetCurrentThreadId(), (void*)low, (void*)high, (void*)sp,
-               GetCurrentThreadId() == gameThread, sp < originalLow);
+        printf("first-chance code=0x%08lX tid=%lu stack=%p..%p rsp=%p\n",
+               code, GetCurrentThreadId(), (void*)low, (void*)high, (void*)sp);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -34,9 +31,9 @@ static void Fail(const char* operation)
 static VOID WINAPI Unused(void*) { ExitProcess(21); }
 static VOID WINAPI Game(void* enterFramework)
 {
-    gameThread = GetCurrentThreadId();
-    GetCurrentThreadStackLimits(&originalLow, &originalHigh);
-    printf("game tid=%lu stack=%p..%p\n", gameThread, (void*)originalLow, (void*)originalHigh);
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low, &high);
+    printf("game tid=%lu stack=%p..%p\n", GetCurrentThreadId(), (void*)low, (void*)high);
     if (enterFramework) {
         auto module = LoadLibraryW(L".\\Entry.dll");
         if (!module) Fail("Loading the .NET Framework helper");
@@ -44,7 +41,7 @@ static VOID WINAPI Game(void* enterFramework)
         if (!enter) Fail("Resolving Enter");
         enter();
         if (!GetModuleHandleW(L"clr.dll")) Fail("Checking for clr.dll");
-        puts("Entered .NET Framework on the original stack.");
+        printf("framework tid=%lu module=clr.dll\n", GetCurrentThreadId());
     }
     if (!LoadLibraryW(L".\\RDR2Coop.asi")) Fail("Loading RDR2Coop.asi");
     if (!AddVectoredExceptionHandler(1, Observe)) Fail("Registering the exception observer");
