@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
 import subprocess
@@ -113,13 +114,22 @@ def launch(target, mode, log):
     log(f"{mode} exit 0x{code:08X}")
     for line in run.stdout.splitlines():
         if line != "tick":
-            log(line, console=line.startswith(("exception ", "finished ")) or "LoadFromStream(" in line)
+            log(
+                line,
+                console=line.startswith(("game ", "exception ", "Probe ", "finished "))
+                or "LoadFromStream(" in line
+                or "Entered .NET Framework" in line
+                or line.startswith(("The loader went idle.", "ScriptHook registration failed.")),
+            )
     core_text = ""
     for name in ("Host", "Core"):
         path = target / "scripts" / f"RDR2Coop.{name}.log"
         if path.exists():
             contents = path.read_text(encoding="utf-8", errors="replace")
             log(f"{name} log\n{contents.replace(str(target), '[test]')}", console=False)
+            for line in contents.splitlines():
+                if "[ERROR]" in line or "entry point" in line or "loader idle" in line:
+                    log(f"{name}: {line}")
             if name == "Core":
                 core_text = contents
     return code, run.stdout, core_text
@@ -149,20 +159,39 @@ def check_result(result):
     return completed, on_worker
 
 
+def report_checks(result, log):
+    code, output, _ = result
+    starts = re.findall(r"(?m)^Probe tid=(\d+) fiber=(True|False)$", output)
+    completed, on_worker = check_result(result)
+    log(
+        f"Checks: constructors={len(starts)}/3, ticks={output.splitlines().count('tick')}/16, "
+        f"key-down={output.splitlines().count('down 117')}/3, "
+        f"key-up={output.splitlines().count('up 117')}/3, "
+        f"completed={completed}, dedicated-worker={on_worker}, exit=0x{code:08X}"
+    )
+    return completed, on_worker
+
+
 def compare(target, log):
+    log("Stock loader path: host/RDR2Coop.cpp OnManagedFiber creates a 16 MiB fiber and switches to it.")
+    log("Managed load: api/Core/ScriptDomain.cs LoadScript calls AssemblyLoadContext.LoadFromStream.")
+    log("The exception line records the first managed exception. It can also appear in a passing run.")
     log("Control runs Co-op directly.")
-    completed, cold_worker = check_result(launch(target, "cold", log))
+    completed, cold_worker = report_checks(launch(target, "cold", log), log)
     if not completed:
         log("CONTROL FAILED. See the report for the loader output.")
         return 2
     log("Repro enters .NET Framework on the game thread before Co-op starts.")
-    for _ in range(WARM_ATTEMPTS):
+    for attempt in range(1, WARM_ATTEMPTS + 1):
+        log(f"Warm run {attempt}/{WARM_ATTEMPTS}")
         result = launch(target, "warm", log)
         code, output, _ = result
+        completed, warm_worker = report_checks(result, log)
         if code == OVERFLOW and "LoadFromStream(" in output:
             log("REPRODUCED 0xC00000FD in LoadFromStream.")
+            log("The early Framework call and Co-op's managed fiber used the game thread; the exception observer")
+            log("recorded its stack pointer below that thread's original stack before the probe constructor ran.")
             return 1
-        completed, warm_worker = check_result(result)
         if not completed:
             log("TEST FAILED. See the report for the loader output.")
             return 2
@@ -204,6 +233,8 @@ def main():
                 print(line, flush=True)
 
         try:
+            log(f"Source: {args.source.resolve()}")
+            log(f"Environment: {platform.platform()}, Python {platform.python_version()}, x64")
             with tempfile.TemporaryDirectory(prefix="rdr2-coop-142-") as folder:
                 target = Path(folder)
                 stage(args.source.resolve(), target, log)
