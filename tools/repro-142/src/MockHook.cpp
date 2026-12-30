@@ -31,6 +31,7 @@ extern "C" __declspec(dllexport) void RunScript()
     gameThread = GetCurrentThreadId();
     gameFiber = current;
     printf("callback frame=%d tid=%lu fiber=%p\n", frames, gameThread, gameFiber);
+    if (!frames) puts("step Running Co-op's ScriptHook callback to load Probe.dll.");
     script();
     ExitProcess(11);
 }
@@ -53,6 +54,7 @@ __declspec(dllexport) void scriptWait(DWORD delay)
     ++frames;
     if (frames == 1 || frames == 6 || frames == 11) Press(VK_F6);
     if (frames == 4) {
+        puts("step Sending Insert to reload the script.");
         puts("Insert pressed");
         Press(VK_INSERT);
     }
@@ -60,6 +62,7 @@ __declspec(dllexport) void scriptWait(DWORD delay)
         // Simulate ScriptHook replacing the game's script fiber after loading a save.
         auto next = CreateFiber(0, Reload, nullptr);
         if (!next) ExitProcess(14);
+        puts("step Switching to a new game fiber to simulate loading a save.");
         SwitchToFiber(next);
     }
     if (frames == 16) {

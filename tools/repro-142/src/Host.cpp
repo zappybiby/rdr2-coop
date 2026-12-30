@@ -4,6 +4,7 @@
 #include <cstdint>
 
 extern "C" __declspec(dllimport) void RunScript();
+static constexpr unsigned reserveMiB = 16;
 static void* reservedFiber;
 static volatile LONG sawException;
 
@@ -35,6 +36,7 @@ static VOID WINAPI Game(void* enterFramework)
     GetCurrentThreadStackLimits(&low, &high);
     printf("game tid=%lu stack=%p..%p\n", GetCurrentThreadId(), (void*)low, (void*)high);
     if (enterFramework) {
+        printf("step Calling .NET Framework on game thread %lu to simulate another mod.\n", GetCurrentThreadId());
         auto module = LoadLibraryW(L".\\Entry.dll");
         if (!module) Fail("Loading the .NET Framework helper");
         auto enter = reinterpret_cast<void(*)()>(GetProcAddress(module, "Enter"));
@@ -43,8 +45,11 @@ static VOID WINAPI Game(void* enterFramework)
         if (!GetModuleHandleW(L"clr.dll")) Fail("Checking for clr.dll");
         printf("framework tid=%lu module=clr.dll\n", GetCurrentThreadId());
     }
+    printf("step Loading RDR2Coop.asi on game thread %lu (%llu MiB stack).\n",
+           GetCurrentThreadId(), (high - low) / (1024 * 1024));
     if (!LoadLibraryW(L".\\RDR2Coop.asi")) Fail("Loading RDR2Coop.asi");
     if (!AddVectoredExceptionHandler(1, Observe)) Fail("Registering the exception observer");
+    printf("step Releasing %u MiB so Windows can place Co-op's stack below the game's.\n", reserveMiB);
     DeleteFiber(reservedFiber);
     RunScript();
 }
@@ -56,7 +61,7 @@ extern "C" __declspec(dllexport) void RunScenario(int warm)
     if (!ConvertThreadToFiber(nullptr)) Fail("ConvertThreadToFiber");
     // Release this slot immediately before Co-op creates its own 16 MiB fiber. Windows can
     // then reuse the lower address. Both runs make and free exactly the same reservations.
-    reservedFiber = CreateFiberEx(4096, 16 * 1024 * 1024, 0, Unused, nullptr);
+    reservedFiber = CreateFiberEx(4096, reserveMiB * 1024 * 1024, 0, Unused, nullptr);
     if (!reservedFiber) Fail("Reserving a lower stack");
     auto game = CreateFiberEx(4096, 1024 * 1024, 0, Game, warm ? &warm : nullptr);
     if (!game) Fail("Creating the game fiber");

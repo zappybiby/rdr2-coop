@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import zipfile
 
 
@@ -212,26 +213,42 @@ class Run:
         return lines
 
 
-def launch(target, mode, details):
+def capture_output(stream, lines, show_steps):
+    for line in stream:
+        lines.append(line)
+        if show_steps and line.startswith("step "):
+            print("  " + line.removeprefix("step "), end="", flush=True)
+
+
+def launch(target, mode, details, *, show_steps=True):
     paths = [target / "scripts" / f"RDR2Coop.{name}.log" for name in ("Host", "Core")]
     for path in paths:
         path.unlink(missing_ok=True)
+    lines = []
     try:
-        run = subprocess.run(
+        with subprocess.Popen(
             [sys.executable, "-I", str(__file__), "--child", mode],
             cwd=target,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
-            timeout=45,
-        )
-        code = run.returncode & 0xFFFFFFFF
-        output = run.stdout
+        ) as process:
+            # Drain the pipe while the main thread enforces the timeout, even if the loader hangs.
+            reader = Thread(target=capture_output, args=(process.stdout, lines, show_steps))
+            reader.start()
+            try:
+                code = process.wait(timeout=45) & 0xFFFFFFFF
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                reader.join()
+        output = "".join(lines)
         details.append(f"Process exit 0x{code:08X}\n{output}")
     except subprocess.TimeoutExpired as error:
-        details.append((error.stdout or b"").decode(errors="replace"))
-        raise RuntimeError(f"{mode} launch timed out after 45 seconds.") from error
+        details.append("".join(lines))
+        scenario = "Co-op alone" if mode == "cold" else ".NET Framework first"
+        raise RuntimeError(f"{scenario} timed out after 45 seconds.") from error
     finally:
         logs = []
         for path in paths:
@@ -246,9 +263,12 @@ def compare(target, control, details):
     if problem := control.problem(False):
         return 2, ["CONTROL FAILED", f"  {problem}", *control.crash_details()]
 
+    print("\n[2/2] Repeat in a fresh process with .NET Framework first", flush=True)
     for attempt in range(1, WARM_ATTEMPTS + 1):
+        if attempt > 1:
+            print(f"  Probe.dll loaded. Retrying to vary stack placement ({attempt}/{WARM_ATTEMPTS}).", flush=True)
         details.append(f"=== .NET Framework first, attempt {attempt} ===")
-        test = launch(target, "warm", details)
+        test = launch(target, "warm", details, show_steps=attempt == 1)
         if test.startup_overflow():
             return 1, [
                 f"REPRODUCED   Stack overflow (0x{test.code:08X})",
@@ -310,7 +330,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix="rdr2-coop-142-") as folder:
             target = Path(folder)
             stage(source, target, details.append)
+            print("Building a mock ScriptHook and a test script (Probe.dll) to run Co-op outside RDR2.", flush=True)
             build(target, details.append)
+            print("\n[1/2] Start Co-op alone", flush=True)
             details.append("=== Co-op alone ===")
             control = launch(target, "cold", details)
             if loader := re.search(r"RDR2Coop\.asi (\S+) loaded from", control.host):
@@ -322,7 +344,7 @@ def main():
         status, summary = 2, [f"ERROR   {error}"]
 
     result = "\n".join(summary)
-    print(f"{title}\n\n{result}\n")
+    print(f"\n{title}\n\n{result}\n")
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", prefix="RDR2-Coop-142-", suffix=".txt", delete=False
     ) as report:
