@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DebugType>none</DebugType>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Probe.cs" />
+    <Reference Include="RDR2Coop.Api" HintPath="$(CoopDir)\RDR2Coop.Api.dll" Private="false"/>
+    <Reference Include="RDR2Coop.Core" HintPath="$(CoopDir)\RDR2Coop.Core.dll" Private="false"/>
+  </ItemGroup>
+</Project>
