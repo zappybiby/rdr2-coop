@@ -173,9 +173,6 @@ def report_checks(result, log):
 
 
 def compare(target, log):
-    log("Stock loader path: host/RDR2Coop.cpp OnManagedFiber creates a 16 MiB fiber and switches to it.")
-    log("Managed load: api/Core/ScriptDomain.cs LoadScript calls AssemblyLoadContext.LoadFromStream.")
-    log("The exception line records the first managed exception. It can also appear in a passing run.")
     log("Control runs Co-op directly.")
     completed, cold_worker = report_checks(launch(target, "cold", log), log)
     if not completed:
@@ -189,8 +186,6 @@ def compare(target, log):
         completed, warm_worker = report_checks(result, log)
         if code == OVERFLOW and "LoadFromStream(" in output:
             log("REPRODUCED 0xC00000FD in LoadFromStream.")
-            log("The early Framework call and Co-op's managed fiber used the game thread; the exception observer")
-            log("recorded its stack pointer below that thread's original stack before the probe constructor ran.")
             return 1
         if not completed:
             log("TEST FAILED. See the report for the loader output.")

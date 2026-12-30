@@ -17,8 +17,8 @@ static LONG CALLBACK Observe(EXCEPTION_POINTERS* event)
         ULONG_PTR low, high;
         GetCurrentThreadStackLimits(&low, &high);
         auto sp = event->ContextRecord->Rsp;
-        printf("exception tid=%lu stack=%p..%p rsp=%p originalThread=%d belowOriginal=%d\n",
-               GetCurrentThreadId(), (void*)low, (void*)high, (void*)sp,
+        printf("exception code=0x%08lX tid=%lu stack=%p..%p rsp=%p originalThread=%d belowOriginal=%d\n",
+               code, GetCurrentThreadId(), (void*)low, (void*)high, (void*)sp,
                GetCurrentThreadId() == gameThread, sp < originalLow);
     }
     return EXCEPTION_CONTINUE_SEARCH;
